@@ -85,6 +85,9 @@ type NetworkInfo struct {
 	EthernetConnected bool   `json:"ethernetConnected"`
 	OpenPorts         []int  `json:"openPorts"`
 	ListeningPorts    []int  `json:"listeningPorts"`
+	// Connections is what the machine is talking to right now, grouped per program and remote
+	// address. Servers older than this field ignore it.
+	Connections []ConnectionInfo `json:"connections"`
 }
 
 func CollectNetworkInfo() NetworkInfo {
@@ -113,6 +116,7 @@ func CollectNetworkInfo() NetworkInfo {
 		for p := range openSet {
 			n.OpenPorts = append(n.OpenPorts, p)
 		}
+		n.Connections = groupConnections(conns, processName)
 	}
 
 	return n
