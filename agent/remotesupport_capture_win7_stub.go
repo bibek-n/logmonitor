@@ -13,3 +13,6 @@ func startLiveSession(cfg *ChatConfig, session *remoteSessionInfo) error {
 }
 
 func stopLiveSession() {}
+
+// Nothing to fetch ahead of time on a build that cannot run a live session.
+func prepareRemoteSupport(cfg *ChatConfig) {}

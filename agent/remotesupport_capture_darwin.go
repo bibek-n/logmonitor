@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
-	"github.com/pion/webrtc/v4/pkg/media/h264reader"
 )
 
 // View-only on macOS: screen capture (below) works exactly like Windows, but remote INPUT
@@ -79,19 +77,12 @@ func startFfmpegCapture(track *webrtc.TrackLocalStaticSample) (*exec.Cmd, error)
 		return nil, err
 	}
 
-	cmd := exec.Command(ffmpeg,
+	args := append([]string{
 		"-f", "avfoundation",
 		"-framerate", fmt.Sprintf("%d", captureFrameRate),
 		"-i", "1:none",
-		"-vcodec", "libx264",
-		"-preset", "ultrafast",
-		"-tune", "zerolatency",
-		"-pix_fmt", "yuv420p",
-		"-profile:v", "baseline",
-		"-x264-params", fmt.Sprintf("keyint=%d:scenecut=0", captureFrameRate*2),
-		"-f", "h264",
-		"-",
-	)
+	}, h264EncodeArgs()...)
+	cmd := exec.Command(ffmpeg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -100,23 +91,7 @@ func startFfmpegCapture(track *webrtc.TrackLocalStaticSample) (*exec.Cmd, error)
 		return nil, err
 	}
 
-	go func() {
-		reader, err := h264reader.NewReader(stdout)
-		if err != nil {
-			remoteSupportLog("h264reader init failed: %v", err)
-			return
-		}
-		frameDuration := time.Second / captureFrameRate
-		for {
-			nal, err := reader.NextNAL()
-			if err != nil {
-				return // ffmpeg exited or pipe closed - stopLiveSession already tore this down
-			}
-			if writeErr := track.WriteSample(media.Sample{Data: nal.Data, Duration: frameDuration}); writeErr != nil {
-				return
-			}
-		}
-	}()
+	go pumpH264Frames(stdout, track)
 
 	return cmd, nil
 }
@@ -210,6 +185,8 @@ func startLiveSession(cfg *ChatConfig, session *remoteSessionInfo) error {
 	dataChannel.OnMessage(func(msg webrtc.DataChannelMessage) {
 		handleRemoteInput(msg.Data, permissionsGranted)
 	})
+
+	watchPeerConnection(cfg, session.SessionID, pc)
 
 	ffmpegCmd, err := startFfmpegCapture(videoTrack)
 	if err != nil {
@@ -306,3 +283,6 @@ func stopLiveSession() {
 	remoteSupportLog("stopped live session")
 	currentLive = nil
 }
+
+// macOS has no managed ffmpeg download; it uses whatever is installed on the Mac.
+func prepareRemoteSupport(cfg *ChatConfig) {}

@@ -20,6 +20,11 @@ import (
 
 const remoteSupportPollInterval = 3 * time.Second
 
+const (
+	remoteSupportStartRetryInterval = 20 * time.Second
+	remoteSupportMaxStartAttempts   = 4
+)
+
 // urlsField accepts the IceServerConfig.urls shape from the server, which is `string |
 // string[]` (see src/lib/remoteSupport/types.ts) - coturn's REST API and browsers both accept
 // either, so the server doesn't normalize it before sending it down.
@@ -148,6 +153,15 @@ func pollSignal(cfg *ChatConfig, sessionID int) ([]signalMessage, error) {
 	return out.Messages, nil
 }
 
+// reportRemoteSupportError sends a short, human-readable reason to the admin console when the
+// live session could not start or connect. Best effort: an older server that does not know
+// this message type simply rejects it, and the reason is still in remote-support.log.
+func reportRemoteSupportError(cfg *ChatConfig, sessionID int, message string) {
+	if err := postSignal(cfg, sessionID, "agent-error", message); err != nil {
+		remoteSupportLog("could not report error for session %d: %v", sessionID, err)
+	}
+}
+
 func remoteSupportConsentURL(cfg *ChatConfig) string {
 	return fmt.Sprintf("%s/remote-support-consent/%s?token=%s", cfg.ServerURL, url.PathEscape(cfg.DeviceID), url.QueryEscape(cfg.ChatToken))
 }
@@ -189,6 +203,10 @@ func runRemoteSupportPoll(cfg *ChatConfig) {
 	var consentOpenedForSession int
 	var liveSessionID int
 	liveRunning := false
+	var lastStartAttempt time.Time
+	var failedSessionID, failedAttempts int
+
+	go prepareRemoteSupport(cfg)
 
 	for {
 		time.Sleep(remoteSupportPollInterval)
@@ -217,10 +235,22 @@ func runRemoteSupportPoll(cfg *ChatConfig) {
 			if !liveRunning || liveSessionID != session.SessionID {
 				if liveRunning {
 					stopLiveSession()
+					liveRunning = false
 				}
+				// A start that failed is retried, but not on every 3-second poll: a few spaced
+				// attempts, each reported to the admin, then it waits for the session to end.
+				if failedSessionID != session.SessionID {
+					failedSessionID, failedAttempts = 0, 0
+				}
+				if failedAttempts >= remoteSupportMaxStartAttempts || time.Since(lastStartAttempt) < remoteSupportStartRetryInterval {
+					continue
+				}
+				lastStartAttempt = time.Now()
 				if err := startLiveSession(cfg, session); err != nil {
 					remoteSupportLog("failed to start live session %d: %v", session.SessionID, err)
-					liveRunning = false
+					failedSessionID = session.SessionID
+					failedAttempts++
+					reportRemoteSupportError(cfg, session.SessionID, "Screen sharing could not start on the PC: "+err.Error())
 				} else {
 					liveRunning = true
 					liveSessionID = session.SessionID
@@ -238,5 +268,5 @@ func runRemoteSupportPoll(cfg *ChatConfig) {
 	}
 }
 
-// startLiveSession and stopLiveSession are implemented in remotesupport_capture_windows.go
+// startLiveSession, stopLiveSession and prepareRemoteSupport are implemented in remotesupport_capture_windows.go
 // (real pion+ffmpeg session) and remotesupport_stub.go (no-op everywhere else).

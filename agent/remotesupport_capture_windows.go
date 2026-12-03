@@ -3,17 +3,23 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
-	"github.com/pion/webrtc/v4/pkg/media/h264reader"
 )
 
 const captureFrameRate = 15
@@ -29,9 +35,24 @@ type liveSession struct {
 	stopPoll  chan struct{}
 }
 
-// ffmpegPath looks in PATH first, then next to this running executable itself - ffmpeg has
-// no other footprint in this app, so the simplest deployable option is dropping ffmpeg.exe
-// alongside the agent binary rather than requiring a separate system-wide install step.
+// managedFfmpegPaths are the places this agent keeps its own copy of ffmpeg.exe when the PC
+// has none: the shared agent data folder first, the user's own profile as a fallback for a PC
+// where a standard user cannot write to ProgramData.
+func managedFfmpegPaths() []string {
+	var paths []string
+	root := os.Getenv("ProgramData")
+	if root == "" {
+		root = `C:\ProgramData`
+	}
+	paths = append(paths, filepath.Join(root, "LogMonitorAgent", "ffmpeg.exe"))
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		paths = append(paths, filepath.Join(local, "LogMonitorAgent", "ffmpeg.exe"))
+	}
+	return paths
+}
+
+// ffmpegPath looks in PATH first, then next to this running executable, then in the agent's
+// own managed locations (see ensureFfmpeg, which fills those from the LogMonitor server).
 func ffmpegPath() (string, error) {
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
 		return p, nil
@@ -42,34 +63,124 @@ func ffmpegPath() (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("ffmpeg.exe not found in PATH or next to agent.exe")
+	for _, candidate := range managedFfmpegPaths() {
+		if info, statErr := os.Stat(candidate); statErr == nil && info.Size() > 0 {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("ffmpeg.exe is not installed on this PC")
 }
+
+var ffmpegDownloadMu sync.Mutex
+
+// ensureFfmpeg returns a usable ffmpeg.exe, downloading it from the LogMonitor server when the
+// PC has none. No employee PC ships with ffmpeg, so without this a session could only ever
+// start on a machine where someone had installed it by hand. The download uses the same
+// low-privilege ChatToken as every other Remote Support call, is checked against the SHA-256
+// the server states, and is only moved into place once that check passes.
+func ensureFfmpeg(cfg *ChatConfig) (string, error) {
+	if p, err := ffmpegPath(); err == nil {
+		return p, nil
+	}
+
+	ffmpegDownloadMu.Lock()
+	defer ffmpegDownloadMu.Unlock()
+	if p, err := ffmpegPath(); err == nil {
+		return p, nil // another caller finished the download while this one waited
+	}
+
+	var lastErr error
+	for _, target := range managedFfmpegPaths() {
+		if err := downloadFfmpeg(cfg, target); err != nil {
+			lastErr = err
+			if strings.HasPrefix(err.Error(), "server:") {
+				break // the server has nothing to give; another folder will not change that
+			}
+			continue
+		}
+		remoteSupportLog("downloaded ffmpeg to %s", target)
+		return target, nil
+	}
+	return "", fmt.Errorf("ffmpeg.exe is not installed on this PC and could not be downloaded (%v)", lastErr)
+}
+
+func downloadFfmpeg(cfg *ChatConfig, target string) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	u := fmt.Sprintf("%s/api/agent/remote-support/chat/ffmpeg?deviceId=%s&token=%s&os=windows",
+		cfg.ServerURL, url.QueryEscape(cfg.DeviceID), url.QueryEscape(cfg.ChatToken))
+	// Roughly 100 MB: far beyond the 10-second budget of the shared polling client.
+	client := &http.Client{Timeout: 30 * time.Minute}
+	resp, err := client.Get(u)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	wantSum := strings.ToLower(resp.Header.Get("X-Content-Sha256"))
+	if resp.StatusCode != http.StatusOK || wantSum == "" {
+		return fmt.Errorf("server: ffmpeg is not available for download (HTTP %d)", resp.StatusCode)
+	}
+
+	tmp := target + ".download"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, hash), resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	if got := hex.EncodeToString(hash.Sum(nil)); got != wantSum {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("downloaded ffmpeg failed its checksum")
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// prepareRemoteSupport fetches ffmpeg ahead of the first request, so an employee's first
+// session does not have to wait for the download. Delayed so it never competes with logon.
+func prepareRemoteSupport(cfg *ChatConfig) {
+	time.Sleep(2 * time.Minute)
+	if _, err := ensureFfmpeg(cfg); err != nil {
+		remoteSupportLog("ffmpeg is not ready yet: %v", err)
+	}
+}
+
+const createNoWindow = 0x08000000
 
 // startFfmpegCapture shells out to ffmpeg's gdigrab input (screen capture requires no
 // additional Windows APIs/permissions beyond what the logged-in user already has) and encodes
-// straight to a low-latency H.264 Annex-B elementary stream on stdout. ultrafast+zerolatency
-// trade compression efficiency for encode speed, which matters far more than bandwidth for an
-// interactive support session; a short, fixed GOP (keyint=30, no scene-cut insertion) bounds
-// how long the far end can be stuck on a broken frame after any packet loss.
-func startFfmpegCapture(track *webrtc.TrackLocalStaticSample) (*exec.Cmd, error) {
-	ffmpeg, err := ffmpegPath()
+// straight to a low-latency H.264 Annex-B elementary stream on stdout - see h264EncodeArgs for
+// the encoder settings and why each frame must stay a single slice.
+func startFfmpegCapture(cfg *ChatConfig, sessionID int, track *webrtc.TrackLocalStaticSample) (*exec.Cmd, error) {
+	ffmpeg, err := ensureFfmpeg(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	cmd := exec.Command(ffmpeg,
+	args := append([]string{
+		"-loglevel", "error",
 		"-f", "gdigrab",
 		"-framerate", fmt.Sprintf("%d", captureFrameRate),
 		"-i", "desktop",
-		"-vcodec", "libx264",
-		"-preset", "ultrafast",
-		"-tune", "zerolatency",
-		"-pix_fmt", "yuv420p",
-		"-profile:v", "baseline",
-		"-x264-params", fmt.Sprintf("keyint=%d:scenecut=0", captureFrameRate*2),
-		"-f", "h264",
-		"-",
-	)
+	}, h264EncodeArgs()...)
+	cmd := exec.Command(ffmpeg, args...)
+	// The tray has no console of its own; without this, ffmpeg would open a visible one on
+	// the employee's desktop for the length of the session.
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -79,20 +190,16 @@ func startFfmpegCapture(track *webrtc.TrackLocalStaticSample) (*exec.Cmd, error)
 	}
 
 	go func() {
-		reader, err := h264reader.NewReader(stdout)
-		if err != nil {
-			remoteSupportLog("h264reader init failed: %v", err)
-			return
-		}
-		frameDuration := time.Second / captureFrameRate
-		for {
-			nal, err := reader.NextNAL()
-			if err != nil {
-				return // ffmpeg exited or pipe closed - stopLiveSession already tore this down
+		pumpH264Frames(stdout, track)
+		// Reaching here means ffmpeg stopped. A normal stop (stopLiveSession killed it) leaves
+		// nothing on stderr; anything else is the reason the picture went away.
+		_ = cmd.Wait()
+		if reason := strings.TrimSpace(stderr.String()); reason != "" {
+			if len(reason) > 400 {
+				reason = reason[len(reason)-400:]
 			}
-			if writeErr := track.WriteSample(media.Sample{Data: nal.Data, Duration: frameDuration}); writeErr != nil {
-				return
-			}
+			remoteSupportLog("ffmpeg stopped for session %d: %s", sessionID, reason)
+			reportRemoteSupportError(cfg, sessionID, "Screen capture stopped on the PC: "+reason)
 		}
 	}()
 
@@ -171,7 +278,9 @@ func startLiveSession(cfg *ChatConfig, session *remoteSessionInfo) error {
 		handleRemoteInput(msg.Data, permissionsGranted)
 	})
 
-	ffmpegCmd, err := startFfmpegCapture(videoTrack)
+	watchPeerConnection(cfg, session.SessionID, pc)
+
+	ffmpegCmd, err := startFfmpegCapture(cfg, session.SessionID, videoTrack)
 	if err != nil {
 		_ = pc.Close()
 		return err
