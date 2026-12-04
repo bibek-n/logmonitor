@@ -36,6 +36,16 @@ func TestParseActiveSessionUsersFromSystemContext(t *testing.T) {
 	}
 }
 
+// Regression: schtasks refuses a task XML file declared as UTF-8, so it is written as
+// UTF-16 little endian with a byte order mark.
+func TestUtf16LEWithBOM(t *testing.T) {
+	got := utf16LEWithBOM("<a>")
+	want := []byte{0xFF, 0xFE, '<', 0, 'a', 0, '>', 0}
+	if string(got) != string(want) {
+		t.Fatalf("got % x, want % x", got, want)
+	}
+}
+
 // Regression: the watchdog must not relaunch (and flash a console window) while the tray runs.
 func TestTrayRunningInOutput(t *testing.T) {
 	running := "\r\nagent.exe                    12104 Console                    1     28,412 K\r\n"

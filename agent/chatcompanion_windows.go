@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -174,9 +175,25 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
+// utf16LEWithBOM encodes s the way schtasks wants a task XML file. schtasks rejects a file
+// that declares encoding="UTF-8" ("The task XML is malformed ... unable to switch the
+// encoding"), which made every registration below fail with exit status 1 since it was
+// written - the logon task was never created or refreshed by the agent. Confirmed with
+// schtasks on Windows 11: the UTF-8 declaration is refused, UTF-16 with a byte order mark
+// is accepted.
+func utf16LEWithBOM(s string) []byte {
+	units := utf16.Encode([]rune(s))
+	out := make([]byte, 0, 2+len(units)*2)
+	out = append(out, 0xFF, 0xFE)
+	for _, u := range units {
+		out = append(out, byte(u), byte(u>>8))
+	}
+	return out
+}
+
 func registerChatAutostartTask(exePath string) error {
 	taskCommand, taskArgs := trayLaunchCommand(exePath)
-	taskXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+	taskXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <LogonTrigger>
@@ -209,13 +226,16 @@ func registerChatAutostartTask(exePath string) error {
 		return err
 	}
 	defer os.Remove(tmpFile.Name())
-	if _, err := tmpFile.WriteString(taskXML); err != nil {
+	if _, err := tmpFile.Write(utf16LEWithBOM(taskXML)); err != nil {
 		tmpFile.Close()
 		return err
 	}
 	tmpFile.Close()
 
-	return exec.Command("schtasks", "/Create", "/TN", chatAutostartTaskName, "/XML", tmpFile.Name(), "/F").Run()
+	if out, err := exec.Command("schtasks", "/Create", "/TN", chatAutostartTaskName, "/XML", tmpFile.Name(), "/F").CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // trayRunningInOutput reports whether "tasklist /FI IMAGENAME eq <exe> /FI SESSION ne 0 /NH"
