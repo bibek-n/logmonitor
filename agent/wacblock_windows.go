@@ -143,7 +143,12 @@ func atomicWriteFile(path string, data []byte) error {
 		os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	// Renaming over the hosts file fails with "Access is denied" whenever another program has
+	// it open at that instant (the DNS Client re-reading it, an antivirus scan). Seen on real
+	// PCs as an intermittent error - 188 times in one day on one of them - that cleared by
+	// itself on a later attempt. A few short retries ride it out, as in renameWithRetry's own
+	// use for agent updates.
+	if err := renameWithRetry(tmpName, path); err != nil {
 		os.Remove(tmpName)
 		return err
 	}
@@ -160,11 +165,14 @@ func atomicWriteFile(path string, data []byte) error {
 // MatchType:"suffix" conceptually implies for a real firewall. A blocked "example.com" stops
 // "example.com" and "www.example.com", but NOT "m.example.com" or any other subdomain that
 // wasn't separately enumerated.
-func applyHostsBlock(domains []string) error {
+//
+// Reports whether the file was actually rewritten, so the caller only flushes the DNS cache
+// when something changed.
+func applyHostsBlock(domains []string) (bool, error) {
 	path := hostsFilePath()
 	existing, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("read hosts file: %w", err)
+		return false, fmt.Errorf("read hosts file: %w", err)
 	}
 
 	kept := stripManagedBlock(string(existing))
@@ -189,7 +197,17 @@ func applyHostsBlock(domains []string) error {
 		newContent = b.String()
 	}
 
-	return atomicWriteFile(path, []byte(newContent))
+	// Nothing to change: leave the file alone. This runs on every heartbeat (every 30 seconds),
+	// and rewriting an identical hosts file each time both invited the rename failure above
+	// and made Windows flush and re-read the file for no reason.
+	if newContent == string(existing) {
+		return false, nil
+	}
+
+	if err := atomicWriteFile(path, []byte(newContent)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func flushDnsCache() {
@@ -381,10 +399,10 @@ func ApplyWacBlocklist(client *Client, domains []string) {
 
 	var errs []string
 
-	if err := applyHostsBlock(normalized); err != nil {
+	if changed, err := applyHostsBlock(normalized); err != nil {
 		log.Printf("wac: hosts file update failed: %v", err)
 		errs = append(errs, fmt.Sprintf("hosts file: %v", err))
-	} else {
+	} else if changed {
 		flushDnsCache()
 	}
 
