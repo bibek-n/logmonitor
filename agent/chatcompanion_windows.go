@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -38,13 +39,83 @@ func installChatCompanion() {
 		return
 	}
 	defer key.Close()
-	autostartCommand := fmt.Sprintf(`"%s" tray`, exePath)
+	autostartCommand := trayLaunchCommandLine(exePath)
 	if err := key.SetStringValue("LogMonitorChat", autostartCommand); err != nil {
 		fmt.Fprintln(os.Stderr, "warning: failed to register chat companion autostart:", err)
 		return
 	}
 
-	_ = exec.Command(exePath, "tray").Start()
+	command, args := trayLaunchCommand(exePath)
+	launch := exec.Command(command)
+	// Set the command line verbatim: Go's own quoting of the arguments is not what
+	// conhost.exe expects for the path of the program it hosts.
+	launch.SysProcAttr = &syscall.SysProcAttr{CmdLine: fmt.Sprintf(`"%s" %s`, command, args)}
+	_ = launch.Start()
+}
+
+// agent.exe is a console program, so starting "agent.exe tray" in an employee's session makes
+// Windows open a console for it - on Windows 11 a Windows Terminal window that flashes on
+// screen for about a second before the tray lets go of it (see detachConsole). Starting it
+// through "conhost.exe --headless" gives it a console with no window at all, so nothing is
+// drawn. Measured on a Windows 11 PC: the direct launch opened a terminal window, the
+// headless one opened none and the tray came up the same.
+//
+// --headless needs Windows 10 1809 (build 17763) or newer; older systems keep the direct
+// launch, which is what they had before.
+const conhostHeadlessMinBuild = 17763
+
+func headlessConhostPath() string {
+	major, _, build := windows.RtlGetNtVersionNumbers()
+	if major < 10 || build < conhostHeadlessMinBuild {
+		return ""
+	}
+	dir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return ""
+	}
+	path := filepath.Join(dir, "conhost.exe")
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	return path
+}
+
+// trayLaunchCommand returns the program and argument string that start the tray without a
+// visible console window where the system supports it.
+func trayLaunchCommand(exePath string) (command, args string) {
+	if conhost := headlessConhostPath(); conhost != "" {
+		return conhost, fmt.Sprintf(`--headless "%s" tray`, exePath)
+	}
+	return exePath, "tray"
+}
+
+func trayLaunchCommandLine(exePath string) string {
+	command, args := trayLaunchCommand(exePath)
+	return fmt.Sprintf(`"%s" %s`, command, args)
+}
+
+// refreshTrayAutostartCommand rewrites this user's Run key entry, when one exists, to the
+// windowless launch. The entry was written once at install time and nothing else can reach
+// it later: the service runs as SYSTEM and has no access to the user's registry hive. Called
+// by the tray itself at startup. Never creates the entry - PCs that rely on the logon task
+// alone stay that way.
+func refreshTrayAutostartCommand() {
+	exePath, err := os.Executable()
+	if err != nil {
+		return
+	}
+	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer key.Close()
+	current, _, err := key.GetStringValue("LogMonitorChat")
+	if err != nil {
+		return
+	}
+	if want := trayLaunchCommandLine(exePath); current != want {
+		_ = key.SetStringValue("LogMonitorChat", want)
+	}
 }
 
 const chatAutostartTaskName = "LogMonitorChatAutostart"
@@ -104,6 +175,7 @@ func xmlEscape(s string) string {
 }
 
 func registerChatAutostartTask(exePath string) error {
+	taskCommand, taskArgs := trayLaunchCommand(exePath)
 	taskXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
@@ -126,11 +198,11 @@ func registerChatAutostartTask(exePath string) error {
   <Actions Context="Author">
     <Exec>
       <Command>%s</Command>
-      <Arguments>tray</Arguments>
+      <Arguments>%s</Arguments>
     </Exec>
   </Actions>
 </Task>
-`, xmlEscape(exePath))
+`, xmlEscape(taskCommand), xmlEscape(taskArgs))
 
 	tmpFile, err := os.CreateTemp("", "logmonitor-chat-task-*.xml")
 	if err != nil {
@@ -285,7 +357,7 @@ func launchChatCompanionForUser(exePath, username string) {
 	// domain account - sanitized separately from the /RU value, which needs the real
 	// backslash-qualified form to correctly resolve.
 	taskName := "LogMonitorChatLaunch-" + strings.NewReplacer(`\`, "_", "/", "_").Replace(qualifiedUsername)
-	create := exec.Command("schtasks", "/Create", "/TN", taskName, "/TR", fmt.Sprintf(`"%s" tray`, exePath),
+	create := exec.Command("schtasks", "/Create", "/TN", taskName, "/TR", trayLaunchCommandLine(exePath),
 		"/SC", "ONCE", "/ST", "23:59", "/RU", qualifiedUsername, "/IT", "/F")
 	if out, err := create.CombinedOutput(); err != nil {
 		log.Printf("chat companion immediate launch for %s failed to schedule (non-fatal): %v %s", qualifiedUsername, err, strings.TrimSpace(string(out)))

@@ -11,3 +11,6 @@ func hasDesktopSession() bool { return true }
 
 // detachConsole is Windows-only (see desktop_windows.go).
 func detachConsole() {}
+
+// refreshTrayAutostartCommand is Windows-only (see chatcompanion_windows.go).
+func refreshTrayAutostartCommand() {}

@@ -152,6 +152,7 @@ func runChatCompanion() {
 	}
 	// No console window for the tray - nothing on screen an employee could close to stop it.
 	detachConsole()
+	refreshTrayAutostartCommand()
 	go runRemoteSupportPoll(cfg)
 	runTray(cfg)
 }
